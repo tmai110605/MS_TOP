@@ -17,6 +17,7 @@ import torchvision.datasets
 #sys.path.append(str(Path('.').absolute().parent))
 from models.datasets import *
 from models.NetTOP import *
+from models.MS_TickNet9 import build_MSTickNet, VARIANTS as MSTICKNET9_VARIANTS
 from models.cross_entropy import LabelSmoothingCrossEntropy
 import writeLogAcc as wA
 
@@ -24,12 +25,19 @@ def get_args():
     """
     Parse the command line arguments.
     """
-    parser = argparse.ArgumentParser(description='NetTOP training script for CIFAR and fine-grained datasets.', formatter_class=argparse.ArgumentDefaultsHelpFormatter)
-    parser.add_argument('-r', '--data-root', type=str, default='../../../datasets/StanfordDogs', help='Dataset root path.')
+    parser = argparse.ArgumentParser(description='NetTOP / MS_TickNet9 training script for CIFAR and fine-grained datasets.', formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    parser.add_argument('-a', '--arch', type=str, choices=['nettop', 'msticknet9'], default='nettop', help='Model architecture.')
+    parser.add_argument('--variant', type=str, choices=list(MSTICKNET9_VARIANTS.keys()), default='full', help='MS_TickNet9 ablation variant.')
+    parser.add_argument('--groups', nargs='+', type=int, default=[1], help='List of group sizes for pointwise/residual convs.')
+    parser.add_argument('--group-threshold', type=int, default=192, help='Channel threshold for grouped pw_in/pw2 in MS_TickNet9.')
+    parser.add_argument('--group-count', type=int, default=2, help='Group count when --group-pw2 is enabled in MS_TickNet9.')
+    parser.add_argument('--group-pw2', action='store_true', help='Enable threshold-based grouping on pw2 in MS_TickNet9.')
+    parser.add_argument('-r', '--data-root', type=str, default='./data', help='Dataset root path.')
     #parser.add_argument('-d', '--dataset', choices=['cifar10', 'cifar100', 'dogs'], required=True, help='Dataset name.')
     parser.add_argument('-d', '--dataset', type=str, choices=['cifar10', 'cifar100', 'dogs'], default='dogs', help='Dataset name.')
-    parser.add_argument('--download', action='store_true', help='Download the specified dataset before running the training.')    
-    parser.add_argument('-g', '--gpu-id', default=1, type=int, help='ID of the GPU to use. Set to -1 to use CPU.')
+    parser.add_argument('--download', dest='download', action='store_true', default=True, help='Download the specified dataset before running the training.')
+    parser.add_argument('--no-download', dest='download', action='store_false', help='Do not download the specified dataset.')
+    parser.add_argument('-g', '--gpu-id', default=0, type=int, help='ID of the GPU to use. Set to -1 to use CPU.')
     parser.add_argument('-j', '--workers', default=4, type=int, help='Number of data loading workers.')
     parser.add_argument('-b', '--batch-size', default=64, type=int, help='Batch size.')        
     parser.add_argument('-e', '--epochs', default=200, type=int, help='Number of total epochs to run.')
@@ -39,6 +47,8 @@ def get_args():
     parser.add_argument('-w', '--weight-decay', default=1e-4, type=float, help='SGD weight decay.')    
     parser.add_argument('--evaluate', dest='evaluate', action='store_true',
                         help='evaluate model on validation set')
+    parser.add_argument('--checkpoint', type=str, default='./checkpoints/StanfordDogs/checkpoint_120_6528.pth',
+                        help='Checkpoint path used with --evaluate.')
     return parser.parse_args()
 
 
@@ -46,9 +56,11 @@ def get_device(args):
     """
     Determine the device to use for the given arguments.
     """
-    if args.gpu_id >= 0:
+    if args.gpu_id >= 0 and torch.cuda.is_available():
         return torch.device('cuda:{}'.format(args.gpu_id))
     else:
+        if args.gpu_id >= 0 and not torch.cuda.is_available():
+            print('CUDA is not available, falling back to CPU.')
         return torch.device('cpu')
     
 
@@ -98,12 +110,8 @@ def get_data_loader(args, train):
     else:
         raise NotImplementedError('Can\'t determine data loader for dataset \'{}\''.format(args.dataset))
     
-    # trigger download only once
-    if args.download:
-        dataset_class(root=args.data_root, train=train, download=True, transform=transform)
-
-    # instantiate dataset class and create data loader from it
-    dataset = dataset_class(root=args.data_root, train=train, download=False, transform=transform)
+    # instantiate dataset class (downloading if requested) and create data loader from it
+    dataset = dataset_class(root=args.data_root, train=train, download=args.download, transform=transform)
     return torch.utils.data.DataLoader(dataset, batch_size=args.batch_size, shuffle=True if train else False, num_workers=args.workers)    
 
 
@@ -162,22 +170,43 @@ def main():
     """
     args = get_args()
     print('Command: {}'.format(' '.join(sys.argv)))
-    args.gpu_id = 0
     device = get_device(args)
     print('Using device {}'.format(device))
     
     # print model with parameter and FLOPs counts    
-    torch.autograd.set_detect_anomaly(True)             
-    #arr_typesize_groups = [2,1,4]
-    arr_typesize_groups = [1]
+    torch.autograd.set_detect_anomaly(True)
+    if args.dataset == 'cifar10':
+        num_classes, is_cifar, dataset_tag = 10, True, 'CIFAR10'
+    elif args.dataset == 'cifar100':
+        num_classes, is_cifar, dataset_tag = 100, True, 'CIFAR100'
+    elif args.dataset == 'dogs':
+        num_classes, is_cifar, dataset_tag = 120, False, 'StanfordDogs'
+    else:
+        raise NotImplementedError('Unsupported dataset \'{}\''.format(args.dataset))
+
+    arr_typesize_groups = args.groups
     
-    for typesize in arr_typesize_groups:    
-        strmode = 'NetTOP_groups_' + str(typesize)
-        pathout = './checkpoints/StanfordDogs_NetTOP/' + strmode
+    for typesize in arr_typesize_groups:
+        if args.arch == 'nettop':
+            strmode = 'NetTOP_groups_' + str(typesize)
+            pathout = './checkpoints/{}_NetTOP/{}'.format(dataset_tag, strmode)
+            model = build_NetTOP(num_classes, cifar=is_cifar, groups=typesize)
+        elif args.arch == 'msticknet9':
+            strmode = 'MSTickNet9_{}_groups_{}'.format(args.variant, typesize)
+            pathout = './checkpoints/{}_MSTickNet9/{}'.format(dataset_tag, strmode)
+            model = build_MSTickNet(
+                num_classes,
+                cifar=is_cifar,
+                groups=typesize,
+                group_threshold=args.group_threshold,
+                group_count=args.group_count,
+                group_pw2=args.group_pw2,
+                **MSTICKNET9_VARIANTS[args.variant],
+            )
+        else:
+            raise NotImplementedError('Unsupported architecture \'{}\''.format(args.arch))
+
         filenameLOG = pathout + '/' + strmode + '.txt'
-        
-        # get model        
-        model = build_NetTOP(120, cifar=False,groups=typesize)
         model = model.to(device)
         
         print(model)
@@ -195,10 +224,10 @@ def main():
         train_loader = get_data_loader(args=args, train=True)
         val_loader = get_data_loader(args=args, train=False)
         if args.evaluate:
-            pathcheckpoint = "./checkpoints/StanfordDogs/checkpoint_120_6528.pth"
+            pathcheckpoint = args.checkpoint
             if os.path.isfile(pathcheckpoint):
                 print("=> loading checkpoint '{}'".format(pathcheckpoint))
-                checkpoint = torch.load(pathcheckpoint)
+                checkpoint = torch.load(pathcheckpoint, map_location=device)
                 model.load_state_dict(checkpoint['model_state_dict'])                
                 del checkpoint
             else:
