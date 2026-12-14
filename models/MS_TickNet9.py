@@ -2,12 +2,89 @@ import torch
 import torch.nn
 import torch.nn.init
 import torch.nn.functional as F
-from .common import conv1x1_block, conv3x3_block, Classifier, conv1x1_group_block
-from .SE_Attention import SE
+from .common import conv1x1_block, conv3x3_block, conv1x1_group_block
+
+
+class SE(torch.nn.Module):
+    def __init__(self, channels, reduction_ratio=16):
+        super().__init__()
+        mid = max(channels // reduction_ratio, 4)
+        self.fc1 = torch.nn.Linear(channels, mid)
+        self.fc2 = torch.nn.Linear(mid, channels)
+
+    def forward(self, x):
+        b, c, _, _ = x.size()
+        s = F.adaptive_avg_pool2d(x, 1).view(b, c)
+        s = F.relu(self.fc1(s), inplace=True)
+        s = torch.sigmoid(self.fc2(s))
+        return x * s.view(b, c, 1, 1)
+
+
+class TriPlaneSE(torch.nn.Module):
+    """
+    Cross-plane Squeeze-and-Excitation across the three orthogonal planes (xy, xz, yz).
+    Squeezes each plane independently, aggregates [s_xy, s_xz, s_yz] through a shared
+    bottleneck MLP, and produces plane-specific channel gates before orthogonal fusion.
+    """
+    def __init__(self, channels, reduction_ratio=32):
+        super().__init__()
+        mid = max(channels // reduction_ratio, 4)
+        self.fc1 = torch.nn.Linear(channels * 3, mid)
+        self.fc2 = torch.nn.Linear(mid, channels * 3)
+
+    def forward(self, xy, xz, yz):
+        b, c, _, _ = xy.size()
+        s_xy = F.adaptive_avg_pool2d(xy, 1).view(b, c)
+        s_xz = F.adaptive_avg_pool2d(xz, 1).view(b, c)
+        s_yz = F.adaptive_avg_pool2d(yz, 1).view(b, c)
+        s = torch.cat([s_xy, s_xz, s_yz], dim=1)
+        w = torch.sigmoid(self.fc2(F.relu(self.fc1(s), inplace=True)))
+        w_xy, w_xz, w_yz = w.chunk(3, dim=1)
+        return (
+            xy * w_xy.view(b, c, 1, 1),
+            xz * w_xz.view(b, c, 1, 1),
+            yz * w_yz.view(b, c, 1, 1),
+        )
+
+
+class DropPath(torch.nn.Module):
+    def __init__(self, drop_prob=0.0):
+        super().__init__()
+        self.drop_prob = drop_prob
+
+    def forward(self, x):
+        if self.drop_prob == 0.0 or not self.training:
+            return x
+        keep = 1.0 - self.drop_prob
+        shape = (x.shape[0],) + (1,) * (x.ndim - 1)
+        mask = keep + torch.rand(shape, dtype=x.dtype, device=x.device)
+        return x.div(keep) * mask.floor_()
+
+
+class Classifier(torch.nn.Module):
+    def __init__(self, in_channels, num_classes, dropout=0.0):
+        super().__init__()
+        if dropout > 0:
+            self.dropout = torch.nn.Dropout(p=dropout)
+        else:
+            self.dropout = None
+        self.fc = torch.nn.Linear(in_channels, num_classes)
+
+    def init_params(self):
+        self.fc.weight.data.normal_(0, 0.01)
+        self.fc.bias.data.zero_()
+
+    def forward(self, x):
+        x = torch.flatten(x, 1)
+        if self.dropout is not None:
+            x = self.dropout(x)
+        x = self.fc(x)
+        return x
 
 
 class ConvPlane(torch.nn.Module):
-    def __init__(self, in_channels, stride=1, Temporal=True, horizontal=True, use_ms=True):
+    def __init__(self, in_channels, stride=1, Temporal=True, horizontal=True, use_ms=True,
+                 use_se=False, se_reduction=32):
         super().__init__()
         self.Temporal = Temporal
         self.horizontal = horizontal
@@ -34,6 +111,7 @@ class ConvPlane(torch.nn.Module):
             else:
                 self.pool = torch.nn.Identity()
         self.bn = torch.nn.BatchNorm2d(in_channels)
+        self.se = SE(in_channels, reduction_ratio=se_reduction) if use_se else torch.nn.Identity()
 
     def _dw(self, x):
         out = self.dw3(x)
@@ -54,28 +132,46 @@ class ConvPlane(torch.nn.Module):
                 x = self._dw(t).view(b, w, c, h).permute(0, 2, 3, 1).contiguous()
             x = self.pool(x)
         x = self.bn(x)
-        return F.relu(x, inplace=True)
+        x = F.relu(x, inplace=True)
+        return self.se(x)
 
 
 class MS3P(torch.nn.Module):
-    def __init__(self, in_channels, stride=1, group_threshold=192, operator='top',
-                 use_ms_1d=True, use_ms_2d=True, use_add_fusion=True):
+    def __init__(self, in_channels, stride=1, groups=2, operator='top',
+                 use_ms_1d=True, use_ms_2d=True, use_add_fusion=True,
+                 se_mode='triplane', se_reduction=32):
         super().__init__()
         self.stride = stride
         self.operator = operator
         self.use_add_fusion = use_add_fusion
-        # Pw_in: same grouping rule as NetTOP's pw1 (shared by the three planes)
-        groups_pw1 = 2 if (group_threshold > 0 and in_channels >= group_threshold and in_channels % 2 == 0) else 1
+        self.se_mode = se_mode
+
+        # Pw_in: same groups policy as NetTOP's pw1, shared by the three planes
         self.pw_in = conv1x1_group_block(in_channels=in_channels, out_channels=in_channels,
-                                         groups=groups_pw1, use_bn=False, activation=None)
+                                         groups=groups, use_bn=False, activation=None)
+
+        # Plane-level SE placement:
+        # - 'per_plane': independent SE inside each ConvPlane (xy, xz, yz)
+        # - 'triplane': cross-plane TriPlaneSE across (xy, xz, yz); falls back to single SE on 1-plane ablations
+        # - 'none': no plane-level SE (used when se_mode='out' at block output)
+        use_per_plane_se = (se_mode == 'per_plane') or (se_mode == 'triplane' and operator != 'top')
+        single_plane_r = 16 if (se_mode == 'triplane' and operator != 'top') else se_reduction
+
         if operator in ('top', 'xy'):
-            self.spatial = ConvPlane(in_channels, stride=stride, Temporal=False, use_ms=use_ms_2d)
+            self.spatial = ConvPlane(in_channels, stride=stride, Temporal=False,
+                                     use_ms=use_ms_2d, use_se=use_per_plane_se, se_reduction=single_plane_r)
         if operator in ('top', 'xz'):
             self.xz = ConvPlane(in_channels, stride=stride, Temporal=True, horizontal=True,
-                                use_ms=use_ms_1d)
+                                use_ms=use_ms_1d, use_se=use_per_plane_se, se_reduction=single_plane_r)
         if operator in ('top', 'yz'):
             self.yz = ConvPlane(in_channels, stride=stride, Temporal=True, horizontal=False,
-                                use_ms=use_ms_1d)
+                                use_ms=use_ms_1d, use_se=use_per_plane_se, se_reduction=single_plane_r)
+
+        if operator == 'top' and se_mode == 'triplane':
+            self.triplane_se = TriPlaneSE(in_channels, reduction_ratio=se_reduction)
+        else:
+            self.triplane_se = None
+
         if operator == 'top' and use_add_fusion:
             self.alpha = torch.nn.Parameter(torch.full((1, in_channels, 1, 1), 0.5))
             self.beta = torch.nn.Parameter(torch.full((1, in_channels, 1, 1), 0.5))
@@ -92,6 +188,8 @@ class MS3P(torch.nn.Module):
         xy = self.spatial(x)
         xz = self.xz(x)
         yz = self.yz(x)
+        if self.triplane_se is not None:
+            xy, xz, yz = self.triplane_se(xy, xz, yz)
         if self.use_add_fusion:
             arg = self.bn_fusion(self.alpha * xz + self.beta * yz)
         else:
@@ -101,23 +199,33 @@ class MS3P(torch.nn.Module):
 
 class MSTOP_Block(torch.nn.Module):
     """
-    TOP block using MS3P, aligned with NetTOP.TOP_Block (same SE, residual, and grouping policy;
-    no DropPath and no shortcut_SE for a fair algorithmic comparison).
+    MS-TOP block aligned with NetTOP's macro-backbone and residual path (no shortcut_SE),
+    incorporating plane-level SE (TriPlaneSE / per-plane SE) and DropPath regularization.
     """
-    def __init__(self, in_channels, out_channels, stride, groups=2,
-                 group_threshold=192, group_count=2, group_pw2=False, **op):
+    def __init__(self, in_channels, out_channels, stride, groups=2, drop_path_rate=0.0,
+                 se_mode='triplane', se_reduction=None, **op):
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
         self.stride = stride
-        self.MS3P = MS3P(in_channels, stride=stride, group_threshold=group_threshold, **op)
-        # PwOut: same grouping rule as NetTOP.TOP_Block
-        if group_pw2 and group_threshold > 0 and in_channels >= group_threshold and in_channels % group_count == 0 and out_channels % group_count == 0:
-            groups_pw2 = group_count
-        else:
-            groups_pw2 = groups
-        self.pw2 = conv1x1_group_block(in_channels=in_channels, out_channels=out_channels, groups=groups_pw2)
-        self.SE = SE(out_channels, 16)
+        self.se_mode = se_mode
+
+        plane_se_mode = se_mode if se_mode in ('triplane', 'per_plane') else 'none'
+        plane_r = se_reduction if se_reduction is not None else 32
+        out_r = se_reduction if se_reduction is not None else 16
+
+        self.MS3P = MS3P(
+            in_channels,
+            stride=stride,
+            groups=groups,
+            se_mode=plane_se_mode,
+            se_reduction=plane_r,
+            **op,
+        )
+        # PwOut
+        self.pw2 = conv1x1_group_block(in_channels=in_channels, out_channels=out_channels, groups=groups)
+        self.SE = SE(out_channels, out_r) if se_mode == 'out' else torch.nn.Identity()
+        self.drop_path = DropPath(drop_path_rate) if drop_path_rate > 0 else torch.nn.Identity()
         if stride == 2 or self.in_channels != self.out_channels:
             self.pointRes = conv1x1_group_block(in_channels=in_channels, out_channels=out_channels,
                                                 stride=stride, groups=groups)
@@ -127,6 +235,7 @@ class MSTOP_Block(torch.nn.Module):
         x = self.MS3P(x)
         x = self.pw2(x)
         x = self.SE(x)
+        x = self.drop_path(x)
         if self.stride == 1 and self.in_channels == self.out_channels:
             x = x + residual
         else:
@@ -146,9 +255,10 @@ class MSTickNet(torch.nn.Module):
                  in_size=(224, 224),
                  use_data_batchnorm=True,
                  groups=2,
-                 group_threshold=192,
-                 group_count=2,
-                 group_pw2=False,
+                 drop_path_max=0.05,
+                 dropout=0.2,
+                 se_mode='triplane',
+                 se_reduction=None,
                  **op):
         super().__init__()
         self.use_data_batchnorm = use_data_batchnorm
@@ -163,12 +273,18 @@ class MSTickNet(torch.nn.Module):
         # init conv
         self.backbone.add_module("init_conv", conv3x3_block(in_channels=in_channels, out_channels=init_conv_channels, stride=init_conv_stride))
 
-        # stages
+        # stages (drop-path rate grows linearly from the second block on)
+        num_blocks = sum(len(s) for s in channels)
+        block_id = 0
         in_channels = init_conv_channels
         for stage_id, stage_channels in enumerate(channels):
             stage = torch.nn.Sequential()
             for unit_id, unit_channels in enumerate(stage_channels):
                 stride = strides[stage_id] if unit_id == 0 else 1
+                if block_id == 0:
+                    drop_path_rate = 0.0
+                else:
+                    drop_path_rate = (block_id - 1) / max(num_blocks - 2, 1) * drop_path_max
                 stage.add_module(
                     "unit{}".format(unit_id + 1),
                     MSTOP_Block(
@@ -176,21 +292,22 @@ class MSTickNet(torch.nn.Module):
                         out_channels=unit_channels,
                         stride=stride,
                         groups=groups,
-                        group_threshold=group_threshold,
-                        group_count=group_count,
-                        group_pw2=group_pw2,
+                        drop_path_rate=drop_path_rate,
+                        se_mode=se_mode,
+                        se_reduction=se_reduction,
                         **op,
                     ),
                 )
                 in_channels = unit_channels
+                block_id += 1
             self.backbone.add_module("stage{}".format(stage_id + 1), stage)
         self.final_conv_channels = 1024
         self.backbone.add_module("final_conv", conv1x1_block(in_channels=in_channels, out_channels=self.final_conv_channels, activation="relu"))
         self.backbone.add_module("global_pool", torch.nn.AdaptiveAvgPool2d(output_size=1))
         in_channels = self.final_conv_channels
 
-        # classifier (no dropout, matching NetTOP)
-        self.classifier = Classifier(in_channels=in_channels, num_classes=num_classes)
+        # classifier
+        self.classifier = Classifier(in_channels=in_channels, num_classes=num_classes, dropout=dropout)
 
         self.init_params()
 
@@ -217,9 +334,10 @@ class MSTickNet(torch.nn.Module):
 
 
 def build_MSTickNet(num_classes, cifar=False, groups=2,
-                    group_threshold=192, group_count=2, group_pw2=False, **kwargs):
+                    drop_path_max=0.05, dropout=0.2,
+                    se_mode='triplane', se_reduction=None, **kwargs):
     init_conv_channels = 32
-    # Same macro-backbone (channels and strides) as build_NetTOP for fair algorithmic comparison
+    # Same macro-backbone (channels and strides) as build_NetTOP
     channels = [[64], [64, 128, 128], [256, 256, 256], [512, 512, 512], [512]]
 
     if cifar:
@@ -238,13 +356,13 @@ def build_MSTickNet(num_classes, cifar=False, groups=2,
                      strides=strides,
                      in_size=in_size,
                      groups=groups,
-                     group_threshold=group_threshold,
-                     group_count=group_count,
-                     group_pw2=group_pw2,
+                     drop_path_max=drop_path_max,
+                     dropout=dropout,
+                     se_mode=se_mode,
+                     se_reduction=se_reduction,
                      **kwargs)
 
 
-# Ablation variants for MS3P
 VARIANTS = {
     'xy':      dict(operator='xy'),
     'xz':      dict(operator='xz'),

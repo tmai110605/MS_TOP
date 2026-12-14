@@ -28,10 +28,11 @@ def get_args():
     parser = argparse.ArgumentParser(description='NetTOP / MS_TickNet9 training script for CIFAR and fine-grained datasets.', formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     parser.add_argument('-a', '--arch', type=str, choices=['nettop', 'msticknet9'], default='nettop', help='Model architecture.')
     parser.add_argument('--variant', type=str, choices=list(MSTICKNET9_VARIANTS.keys()), default='full', help='MS_TickNet9 ablation variant.')
+    parser.add_argument('--se-mode', type=str, choices=['triplane', 'per_plane', 'out'], default='triplane', help='SE placement for MS_TickNet9.')
+    parser.add_argument('--se-reduction', type=int, default=None, help='SE reduction ratio for MS_TickNet9 (default: 32 for plane modes, 16 for out).')
+    parser.add_argument('--drop-path', type=float, default=0.05, help='Max DropPath rate for MS_TickNet9.')
+    parser.add_argument('--dropout', type=float, default=0.2, help='Classifier dropout for MS_TickNet9.')
     parser.add_argument('--groups', nargs='+', type=int, default=[1], help='List of group sizes for pointwise/residual convs.')
-    parser.add_argument('--group-threshold', type=int, default=192, help='Channel threshold for grouped pw_in/pw2 in MS_TickNet9.')
-    parser.add_argument('--group-count', type=int, default=2, help='Group count when --group-pw2 is enabled in MS_TickNet9.')
-    parser.add_argument('--group-pw2', action='store_true', help='Enable threshold-based grouping on pw2 in MS_TickNet9.')
     parser.add_argument('-r', '--data-root', type=str, default='./data', help='Dataset root path.')
     #parser.add_argument('-d', '--dataset', choices=['cifar10', 'cifar100', 'dogs'], required=True, help='Dataset name.')
     parser.add_argument('-d', '--dataset', type=str, choices=['cifar10', 'cifar100', 'dogs'], default='dogs', help='Dataset name.')
@@ -192,15 +193,16 @@ def main():
             pathout = './checkpoints/{}_NetTOP/{}'.format(dataset_tag, strmode)
             model = build_NetTOP(num_classes, cifar=is_cifar, groups=typesize)
         elif args.arch == 'msticknet9':
-            strmode = 'MSTickNet9_{}_groups_{}'.format(args.variant, typesize)
+            strmode = 'MSTickNet9_{}_{}_groups_{}'.format(args.variant, args.se_mode, typesize)
             pathout = './checkpoints/{}_MSTickNet9/{}'.format(dataset_tag, strmode)
             model = build_MSTickNet(
                 num_classes,
                 cifar=is_cifar,
                 groups=typesize,
-                group_threshold=args.group_threshold,
-                group_count=args.group_count,
-                group_pw2=args.group_pw2,
+                drop_path_max=args.drop_path,
+                dropout=args.dropout,
+                se_mode=args.se_mode,
+                se_reduction=args.se_reduction,
                 **MSTICKNET9_VARIANTS[args.variant],
             )
         else:
