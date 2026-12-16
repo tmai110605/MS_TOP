@@ -31,6 +31,7 @@ def get_args():
     parser.add_argument('--se-mode', type=str, choices=['triplane', 'per_plane', 'out'], default='triplane', help='SE placement for MS_TickNet9.')
     parser.add_argument('--se-reduction', type=int, default=None, help='SE reduction ratio for MS_TickNet9 (default: 32 for plane modes, 16 for out).')
     parser.add_argument('--drop-path', type=float, default=0.05, help='Max DropPath rate for MS_TickNet9.')
+    parser.add_argument('--no-drop-path', action='store_true', help='Disable DropPath for MS_TickNet9 (sets drop-path to 0.0).')
     parser.add_argument('--dropout', type=float, default=0.2, help='Classifier dropout for MS_TickNet9.')
     parser.add_argument('--groups', nargs='+', type=int, default=[1], help='List of group sizes for pointwise/residual convs.')
     parser.add_argument('-r', '--data-root', type=str, default='./data', help='Dataset root path.')
@@ -193,13 +194,15 @@ def main():
             pathout = './checkpoints/{}_NetTOP/{}'.format(dataset_tag, strmode)
             model = build_NetTOP(num_classes, cifar=is_cifar, groups=typesize)
         elif args.arch == 'msticknet9':
-            strmode = 'MSTickNet9_{}_{}_groups_{}'.format(args.variant, args.se_mode, typesize)
+            drop_path_max = 0.0 if args.no_drop_path else args.drop_path
+            dp_tag = '_nodroppath' if drop_path_max <= 0.0 else ''
+            strmode = 'MSTickNet9_{}_{}{}_groups_{}'.format(args.variant, args.se_mode, dp_tag, typesize)
             pathout = './checkpoints/{}_MSTickNet9/{}'.format(dataset_tag, strmode)
             model = build_MSTickNet(
                 num_classes,
                 cifar=is_cifar,
                 groups=typesize,
-                drop_path_max=args.drop_path,
+                drop_path_max=drop_path_max,
                 dropout=args.dropout,
                 se_mode=args.se_mode,
                 se_reduction=args.se_reduction,

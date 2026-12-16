@@ -21,11 +21,8 @@ class SE(torch.nn.Module):
 
 
 class TriPlaneSE(torch.nn.Module):
-    """
-    Cross-plane Squeeze-and-Excitation across the three orthogonal planes (xy, xz, yz).
-    Squeezes each plane independently, aggregates [s_xy, s_xz, s_yz] through a shared
-    bottleneck MLP, and produces plane-specific channel gates before orthogonal fusion.
-    """
+    # SE chéo cho 3 mặt phẳng trực giao
+    # squeeze  từng mặt phẳng, ghép lại qua MLP chung rồi tạo trọng số riêng trước khi fusion
     def __init__(self, channels, reduction_ratio=32):
         super().__init__()
         mid = max(channels // reduction_ratio, 4)
@@ -89,21 +86,17 @@ class ConvPlane(torch.nn.Module):
         self.Temporal = Temporal
         self.horizontal = horizontal
         if self.Temporal is False:
-            # xy plane: DW 3x3 (+ DW 5x5), stride s
-            self.dw3 = torch.nn.Conv2d(in_channels, in_channels, 3, stride, 1,
-                                       groups=in_channels, bias=False)
+            # mp xy: DW 3x3, thêm DW 5x5 nếu bật đa tỉ lệ
+            self.dw3 = torch.nn.Conv2d(in_channels, in_channels, 3, stride, 1, groups=in_channels, bias=False)
             if use_ms:
-                self.dw5 = torch.nn.Conv2d(in_channels, in_channels, 5, stride, 2,
-                                           groups=in_channels, bias=False)
+                self.dw5 = torch.nn.Conv2d(in_channels, in_channels, 5, stride, 2, groups=in_channels, bias=False)
             else:
                 self.dw5 = None
         else:
-            # xz (horizontal, along w) or yz (along h): depthwise Conv1d k=3 (+ k=5), one kernel per channel
-            self.dw3 = torch.nn.Conv1d(in_channels, in_channels, 3, 1, 1,
-                                       groups=in_channels, bias=False)
+            # mp xz hoặc yz DW Conv1d k=3 (+ k=5) theo từng kênh
+            self.dw3 = torch.nn.Conv1d(in_channels, in_channels, 3, 1, 1, groups=in_channels, bias=False)
             if use_ms:
-                self.dw5 = torch.nn.Conv1d(in_channels, in_channels, 5, 1, 2,
-                                           groups=in_channels, bias=False)
+                self.dw5 = torch.nn.Conv1d(in_channels, in_channels, 5, 1, 2, groups=in_channels, bias=False)
             else:
                 self.dw5 = None
             if stride > 1:
@@ -146,26 +139,23 @@ class MS3P(torch.nn.Module):
         self.use_add_fusion = use_add_fusion
         self.se_mode = se_mode
 
-        # Pw_in: same groups policy as NetTOP's pw1, shared by the three planes
+        # pw_in dùng chung cho cả 3 mặt phẳng, chia groups giống pw1 của NetTOP
         self.pw_in = conv1x1_group_block(in_channels=in_channels, out_channels=in_channels,
                                          groups=groups, use_bn=False, activation=None)
 
-        # Plane-level SE placement:
-        # - 'per_plane': independent SE inside each ConvPlane (xy, xz, yz)
-        # - 'triplane': cross-plane TriPlaneSE across (xy, xz, yz); falls back to single SE on 1-plane ablations
-        # - 'none': no plane-level SE (used when se_mode='out' at block output)
+        # chọn kiểu đặt SE:
+        # per_plane: mỗi mặt phẳng có 1 SE riêng
+        # triplane: SE chéo cả 3 mặt phẳng
+        # none: kiểu top net góc
         use_per_plane_se = (se_mode == 'per_plane') or (se_mode == 'triplane' and operator != 'top')
         single_plane_r = 16 if (se_mode == 'triplane' and operator != 'top') else se_reduction
 
         if operator in ('top', 'xy'):
-            self.spatial = ConvPlane(in_channels, stride=stride, Temporal=False,
-                                     use_ms=use_ms_2d, use_se=use_per_plane_se, se_reduction=single_plane_r)
+            self.spatial = ConvPlane(in_channels, stride=stride, Temporal=False, use_ms=use_ms_2d, use_se=use_per_plane_se, se_reduction=single_plane_r)
         if operator in ('top', 'xz'):
-            self.xz = ConvPlane(in_channels, stride=stride, Temporal=True, horizontal=True,
-                                use_ms=use_ms_1d, use_se=use_per_plane_se, se_reduction=single_plane_r)
+            self.xz = ConvPlane(in_channels, stride=stride, Temporal=True, horizontal=True, use_ms=use_ms_1d, use_se=use_per_plane_se, se_reduction=single_plane_r)
         if operator in ('top', 'yz'):
-            self.yz = ConvPlane(in_channels, stride=stride, Temporal=True, horizontal=False,
-                                use_ms=use_ms_1d, use_se=use_per_plane_se, se_reduction=single_plane_r)
+            self.yz = ConvPlane(in_channels, stride=stride, Temporal=True, horizontal=False, use_ms=use_ms_1d, use_se=use_per_plane_se, se_reduction=single_plane_r)
 
         if operator == 'top' and se_mode == 'triplane':
             self.triplane_se = TriPlaneSE(in_channels, reduction_ratio=se_reduction)
@@ -198,10 +188,7 @@ class MS3P(torch.nn.Module):
 
 
 class MSTOP_Block(torch.nn.Module):
-    """
-    MS-TOP block aligned with NetTOP's macro-backbone and residual path (no shortcut_SE),
-    incorporating plane-level SE (TriPlaneSE / per-plane SE) and DropPath regularization.
-    """
+    
     def __init__(self, in_channels, out_channels, stride, groups=2, drop_path_rate=0.0,
                  se_mode='triplane', se_reduction=None, **op):
         super().__init__()
@@ -222,13 +209,12 @@ class MSTOP_Block(torch.nn.Module):
             se_reduction=plane_r,
             **op,
         )
-        # PwOut
+       
         self.pw2 = conv1x1_group_block(in_channels=in_channels, out_channels=out_channels, groups=groups)
         self.SE = SE(out_channels, out_r) if se_mode == 'out' else torch.nn.Identity()
         self.drop_path = DropPath(drop_path_rate) if drop_path_rate > 0 else torch.nn.Identity()
         if stride == 2 or self.in_channels != self.out_channels:
-            self.pointRes = conv1x1_group_block(in_channels=in_channels, out_channels=out_channels,
-                                                stride=stride, groups=groups)
+            self.pointRes = conv1x1_group_block(in_channels=in_channels, out_channels=out_channels, stride=stride, groups=groups)
 
     def forward(self, x):
         residual = x
@@ -266,14 +252,13 @@ class MSTickNet(torch.nn.Module):
 
         self.backbone = torch.nn.Sequential()
 
-        # data batchnorm (enabled by default, matching NetTOP)
+        
         if self.use_data_batchnorm:
             self.backbone.add_module("data_bn", torch.nn.BatchNorm2d(num_features=in_channels))
 
-        # init conv
+       
         self.backbone.add_module("init_conv", conv3x3_block(in_channels=in_channels, out_channels=init_conv_channels, stride=init_conv_stride))
 
-        # stages (drop-path rate grows linearly from the second block on)
         num_blocks = sum(len(s) for s in channels)
         block_id = 0
         in_channels = init_conv_channels
@@ -306,13 +291,13 @@ class MSTickNet(torch.nn.Module):
         self.backbone.add_module("global_pool", torch.nn.AdaptiveAvgPool2d(output_size=1))
         in_channels = self.final_conv_channels
 
-        # classifier
+       
         self.classifier = Classifier(in_channels=in_channels, num_classes=num_classes, dropout=dropout)
 
         self.init_params()
 
     def init_params(self):
-        # backbone
+        
         for name, module in self.backbone.named_modules():
             if isinstance(module, (torch.nn.Conv1d, torch.nn.Conv2d)):
                 torch.nn.init.kaiming_uniform_(module.weight)
@@ -324,7 +309,7 @@ class MSTickNet(torch.nn.Module):
             elif isinstance(module, (torch.nn.BatchNorm1d, torch.nn.BatchNorm2d)):
                 module.weight.data.fill_(1)
                 module.bias.data.zero_()
-        # classifier
+        
         self.classifier.init_params()
 
     def forward(self, x):
@@ -337,7 +322,7 @@ def build_MSTickNet(num_classes, cifar=False, groups=2,
                     drop_path_max=0.05, dropout=0.2,
                     se_mode='triplane', se_reduction=None, **kwargs):
     init_conv_channels = 32
-    # Same macro-backbone (channels and strides) as build_NetTOP
+    
     channels = [[64], [64, 128, 128], [256, 256, 256], [512, 512, 512], [512]]
 
     if cifar:
