@@ -2,7 +2,7 @@ import torch
 import torch.nn
 import torch.nn.init
 import torch.nn.functional as F
-from .common import conv1x1_block, conv3x3_block, conv1x1_group_block
+from .common import conv1x1_block, conv3x3_block, conv3x3_dw_block, conv1x1_group_block
 
 
 class SE(torch.nn.Module):
@@ -80,25 +80,17 @@ class Classifier(torch.nn.Module):
 
 
 class ConvPlane(torch.nn.Module):
-    def __init__(self, in_channels, stride=1, Temporal=True, horizontal=True, use_ms=True,
+    def __init__(self, in_channels, stride=1, Temporal=True, horizontal=True,
                  use_se=False, se_reduction=32):
         super().__init__()
         self.Temporal = Temporal
         self.horizontal = horizontal
         if self.Temporal is False:
-            # mp xy: DW 3x3, thêm DW 5x5 nếu bật đa tỉ lệ
+            # mp xy: DW 3x3
             self.dw3 = torch.nn.Conv2d(in_channels, in_channels, 3, stride, 1, groups=in_channels, bias=False)
-            if use_ms:
-                self.dw5 = torch.nn.Conv2d(in_channels, in_channels, 5, stride, 2, groups=in_channels, bias=False)
-            else:
-                self.dw5 = None
         else:
-            # mp xz hoặc yz DW Conv1d k=3 (+ k=5) theo từng kênh
+            # mp xz hoặc yz: DW Conv1d k=3 theo từng kênh
             self.dw3 = torch.nn.Conv1d(in_channels, in_channels, 3, 1, 1, groups=in_channels, bias=False)
-            if use_ms:
-                self.dw5 = torch.nn.Conv1d(in_channels, in_channels, 5, 1, 2, groups=in_channels, bias=False)
-            else:
-                self.dw5 = None
             if stride > 1:
                 self.pool = torch.nn.AvgPool2d(stride, stride, ceil_mode=True)
             else:
@@ -106,33 +98,83 @@ class ConvPlane(torch.nn.Module):
         self.bn = torch.nn.BatchNorm2d(in_channels)
         self.se = SE(in_channels, reduction_ratio=se_reduction) if use_se else torch.nn.Identity()
 
-    def _dw(self, x):
-        out = self.dw3(x)
-        if self.dw5 is not None:
-            out = out + self.dw5(x)
-        return out
-
     def forward(self, x):
         if self.Temporal is False:
-            x = self._dw(x)
+            x = self.dw3(x)
         else:
             b, c, h, w = x.size()
             if self.horizontal:
                 t = x.permute(0, 2, 1, 3).contiguous().view(b * h, c, w)
-                x = self._dw(t).view(b, h, c, w).permute(0, 2, 1, 3).contiguous()
+                x = self.dw3(t).view(b, h, c, w).permute(0, 2, 1, 3).contiguous()
             else:
                 t = x.permute(0, 3, 1, 2).contiguous().view(b * w, c, h)
-                x = self._dw(t).view(b, w, c, h).permute(0, 2, 3, 1).contiguous()
+                x = self.dw3(t).view(b, w, c, h).permute(0, 2, 3, 1).contiguous()
             x = self.pool(x)
         x = self.bn(x)
         x = F.relu(x, inplace=True)
         return self.se(x)
 
 
+class NetTOPTemporalPlanes(torch.nn.Module):
+    # mặt phẳng xz, yz kiểu NetTOP gốc: DW Conv2d 3x3 cố định size + bottleneck 1/16 khi stride=2
+    def __init__(self, in_channels, stride=1, in_size=(224, 224),
+                 use_se=False, se_reduction=32):
+        super().__init__()
+        self.in_size = in_size
+        self.stride = stride
+        if in_size == (32, 32):
+            self.ConvPlane_32 = conv3x3_dw_block(channels=32, stride=1)
+            self.ConvPlane_16 = conv3x3_dw_block(channels=16, stride=1)
+            self.ConvPlane_8 = conv3x3_dw_block(channels=8, stride=1)
+        if in_size == (224, 224):
+            self.ConvPlane_112 = conv3x3_dw_block(channels=112, stride=1)
+            self.ConvPlane_56 = conv3x3_dw_block(channels=56, stride=1)
+            self.ConvPlane_28 = conv3x3_dw_block(channels=28, stride=1)
+            self.ConvPlane_14 = conv3x3_dw_block(channels=14, stride=1)
+        if stride == 2:
+            mid = in_channels // 16
+            self.pw_temporal = torch.nn.Sequential(
+                conv1x1_block(in_channels=in_channels, out_channels=mid),
+                conv3x3_dw_block(channels=mid, stride=stride),
+                conv1x1_block(in_channels=mid, out_channels=in_channels),
+            )
+        self.se_xz = SE(in_channels, reduction_ratio=se_reduction) if use_se else torch.nn.Identity()
+        self.se_yz = SE(in_channels, reduction_ratio=se_reduction) if use_se else torch.nn.Identity()
+
+    def forward(self, x):
+        _, _, h, w = x.size()
+        xz = torch.transpose(x, 1, 2)
+        yz = torch.transpose(x, 1, 3)
+
+        if self.in_size == (32, 32):
+            if h == 32 and w == 32:
+                xz, yz = self.ConvPlane_32(xz), self.ConvPlane_32(yz)
+            elif h == 16 and w == 16:
+                xz, yz = self.ConvPlane_16(xz), self.ConvPlane_16(yz)
+            elif h == 8 and w == 8:
+                xz, yz = self.ConvPlane_8(xz), self.ConvPlane_8(yz)
+        if self.in_size == (224, 224):
+            if h == 112 and w == 112:
+                xz, yz = self.ConvPlane_112(xz), self.ConvPlane_112(yz)
+            elif h == 56 and w == 56:
+                xz, yz = self.ConvPlane_56(xz), self.ConvPlane_56(yz)
+            elif h == 28 and w == 28:
+                xz, yz = self.ConvPlane_28(xz), self.ConvPlane_28(yz)
+            elif h == 14 and w == 14:
+                xz, yz = self.ConvPlane_14(xz), self.ConvPlane_14(yz)
+
+        xz = torch.transpose(xz, 1, 2).contiguous()
+        yz = torch.transpose(yz, 1, 3).contiguous()
+        if self.stride == 2:
+            xz = self.pw_temporal(xz)
+            yz = self.pw_temporal(yz)
+        return self.se_xz(xz), self.se_yz(yz)
+
+
 class MS3P(torch.nn.Module):
     def __init__(self, in_channels, stride=1, groups=2, operator='top',
-                 use_ms_1d=True, use_ms_2d=True, use_add_fusion=True,
-                 se_mode='triplane', se_reduction=32):
+                 use_add_fusion=True, se_mode='triplane', se_reduction=32,
+                 in_size=(224, 224), use_conv1d_planes=True):
         super().__init__()
         self.stride = stride
         self.operator = operator
@@ -151,11 +193,15 @@ class MS3P(torch.nn.Module):
         single_plane_r = 16 if (se_mode == 'triplane' and operator != 'top') else se_reduction
 
         if operator in ('top', 'xy'):
-            self.spatial = ConvPlane(in_channels, stride=stride, Temporal=False, use_ms=use_ms_2d, use_se=use_per_plane_se, se_reduction=single_plane_r)
-        if operator in ('top', 'xz'):
-            self.xz = ConvPlane(in_channels, stride=stride, Temporal=True, horizontal=True, use_ms=use_ms_1d, use_se=use_per_plane_se, se_reduction=single_plane_r)
-        if operator in ('top', 'yz'):
-            self.yz = ConvPlane(in_channels, stride=stride, Temporal=True, horizontal=False, use_ms=use_ms_1d, use_se=use_per_plane_se, se_reduction=single_plane_r)
+            self.spatial = ConvPlane(in_channels, stride=stride, Temporal=False, use_se=use_per_plane_se, se_reduction=single_plane_r)
+        if operator == 'top' and not use_conv1d_planes:
+            self.orig_temporal = NetTOPTemporalPlanes(in_channels, stride=stride, in_size=in_size, use_se=use_per_plane_se, se_reduction=single_plane_r)
+        else:
+            self.orig_temporal = None
+            if operator in ('top', 'xz'):
+                self.xz = ConvPlane(in_channels, stride=stride, Temporal=True, horizontal=True, use_se=use_per_plane_se, se_reduction=single_plane_r)
+            if operator in ('top', 'yz'):
+                self.yz = ConvPlane(in_channels, stride=stride, Temporal=True, horizontal=False, use_se=use_per_plane_se, se_reduction=single_plane_r)
 
         if operator == 'top' and se_mode == 'triplane':
             self.triplane_se = TriPlaneSE(in_channels, reduction_ratio=se_reduction)
@@ -176,8 +222,11 @@ class MS3P(torch.nn.Module):
         if self.operator == 'yz':
             return self.yz(x)
         xy = self.spatial(x)
-        xz = self.xz(x)
-        yz = self.yz(x)
+        if self.orig_temporal is not None:
+            xz, yz = self.orig_temporal(x)
+        else:
+            xz = self.xz(x)
+            yz = self.yz(x)
         if self.triplane_se is not None:
             xy, xz, yz = self.triplane_se(xy, xz, yz)
         if self.use_add_fusion:
@@ -190,7 +239,7 @@ class MS3P(torch.nn.Module):
 class MSTOP_Block(torch.nn.Module):
     
     def __init__(self, in_channels, out_channels, stride, groups=2, drop_path_rate=0.0,
-                 se_mode='triplane', se_reduction=None, **op):
+                 se_mode='triplane', se_reduction=None, in_size=(224, 224), **op):
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
@@ -207,6 +256,7 @@ class MSTOP_Block(torch.nn.Module):
             groups=groups,
             se_mode=plane_se_mode,
             se_reduction=plane_r,
+            in_size=in_size,
             **op,
         )
        
@@ -280,6 +330,7 @@ class MSTickNet(torch.nn.Module):
                         drop_path_rate=drop_path_rate,
                         se_mode=se_mode,
                         se_reduction=se_reduction,
+                        in_size=in_size,
                         **op,
                     ),
                 )
@@ -349,10 +400,10 @@ def build_MSTickNet(num_classes, cifar=False, groups=2,
 
 
 VARIANTS = {
-    'xy':      dict(operator='xy'),
-    'xz':      dict(operator='xz'),
-    'yz':      dict(operator='yz'),
-    'sk_add':  dict(operator='top', use_ms_1d=False, use_ms_2d=False),
-    'ms_mult': dict(operator='top', use_add_fusion=False),
-    'full':    dict(operator='top'),
+    'xy':           dict(operator='xy'),
+    'xz':           dict(operator='xz'),
+    'yz':           dict(operator='yz'),
+    'mult':         dict(operator='top', use_add_fusion=False),
+    'conv2d_plane': dict(operator='top', use_add_fusion=True, use_conv1d_planes=False),
+    'full':         dict(operator='top', use_add_fusion=True),
 }
