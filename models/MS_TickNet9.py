@@ -3,45 +3,31 @@ import torch.nn
 import torch.nn.init
 import torch.nn.functional as F
 from .common import conv1x1_block, conv3x3_block, conv3x3_dw_block, conv1x1_group_block
+from .TriPlane_SE import SE, TriPlaneSE
+from .TriPlane_ECA import TriPlaneECA
+from .TriPlane_CBAM import TriPlaneCBAM
+from .eca_module import eca_layer
+from .cbam import CBAM
 
 
-class SE(torch.nn.Module):
-    def __init__(self, channels, reduction_ratio=16):
-        super().__init__()
-        mid = max(channels // reduction_ratio, 4)
-        self.fc1 = torch.nn.Linear(channels, mid)
-        self.fc2 = torch.nn.Linear(mid, channels)
-
-    def forward(self, x):
-        b, c, _, _ = x.size()
-        s = F.adaptive_avg_pool2d(x, 1).view(b, c)
-        s = F.relu(self.fc1(s), inplace=True)
-        s = torch.sigmoid(self.fc2(s))
-        return x * s.view(b, c, 1, 1)
+def _build_single_attn(attn_type, channels, reduction_ratio):
+    if attn_type == 'se':
+        return SE(channels, reduction_ratio=reduction_ratio)
+    if attn_type == 'eca':
+        return eca_layer(channels)
+    if attn_type == 'cbam':
+        return CBAM(channels, reduction_ratio=min(reduction_ratio, max(channels // 4, 1)))
+    raise ValueError("Unsupported attn_type '{}'".format(attn_type))
 
 
-class TriPlaneSE(torch.nn.Module):
-    # SE chéo cho 3 mặt phẳng trực giao
-    # squeeze  từng mặt phẳng, ghép lại qua MLP chung rồi tạo trọng số riêng trước khi fusion
-    def __init__(self, channels, reduction_ratio=32):
-        super().__init__()
-        mid = max(channels // reduction_ratio, 4)
-        self.fc1 = torch.nn.Linear(channels * 3, mid)
-        self.fc2 = torch.nn.Linear(mid, channels * 3)
-
-    def forward(self, xy, xz, yz):
-        b, c, _, _ = xy.size()
-        s_xy = F.adaptive_avg_pool2d(xy, 1).view(b, c)
-        s_xz = F.adaptive_avg_pool2d(xz, 1).view(b, c)
-        s_yz = F.adaptive_avg_pool2d(yz, 1).view(b, c)
-        s = torch.cat([s_xy, s_xz, s_yz], dim=1)
-        w = torch.sigmoid(self.fc2(F.relu(self.fc1(s), inplace=True)))
-        w_xy, w_xz, w_yz = w.chunk(3, dim=1)
-        return (
-            xy * w_xy.view(b, c, 1, 1),
-            xz * w_xz.view(b, c, 1, 1),
-            yz * w_yz.view(b, c, 1, 1),
-        )
+def _build_triplane_attn(attn_type, channels, reduction_ratio):
+    if attn_type == 'se':
+        return TriPlaneSE(channels, reduction_ratio=reduction_ratio)
+    if attn_type == 'eca':
+        return TriPlaneECA(channels)
+    if attn_type == 'cbam':
+        return TriPlaneCBAM(channels, reduction_ratio=reduction_ratio)
+    raise ValueError("Unsupported attn_type '{}'".format(attn_type))
 
 
 class DropPath(torch.nn.Module):
@@ -81,7 +67,7 @@ class Classifier(torch.nn.Module):
 
 class ConvPlane(torch.nn.Module):
     def __init__(self, in_channels, stride=1, Temporal=True, horizontal=True,
-                 use_se=False, se_reduction=32):
+                 use_se=False, se_reduction=32, attn_type='se'):
         super().__init__()
         self.Temporal = Temporal
         self.horizontal = horizontal
@@ -96,7 +82,7 @@ class ConvPlane(torch.nn.Module):
             else:
                 self.pool = torch.nn.Identity()
         self.bn = torch.nn.BatchNorm2d(in_channels)
-        self.se = SE(in_channels, reduction_ratio=se_reduction) if use_se else torch.nn.Identity()
+        self.se = _build_single_attn(attn_type, in_channels, se_reduction) if use_se else torch.nn.Identity()
 
     def forward(self, x):
         if self.Temporal is False:
@@ -118,7 +104,7 @@ class ConvPlane(torch.nn.Module):
 class NetTOPTemporalPlanes(torch.nn.Module):
     # mặt phẳng xz, yz kiểu NetTOP gốc: DW Conv2d 3x3 cố định size + bottleneck 1/16 khi stride=2
     def __init__(self, in_channels, stride=1, in_size=(224, 224),
-                 use_se=False, se_reduction=32):
+                 use_se=False, se_reduction=32, attn_type='se'):
         super().__init__()
         self.in_size = in_size
         self.stride = stride
@@ -138,8 +124,8 @@ class NetTOPTemporalPlanes(torch.nn.Module):
                 conv3x3_dw_block(channels=mid, stride=stride),
                 conv1x1_block(in_channels=mid, out_channels=in_channels),
             )
-        self.se_xz = SE(in_channels, reduction_ratio=se_reduction) if use_se else torch.nn.Identity()
-        self.se_yz = SE(in_channels, reduction_ratio=se_reduction) if use_se else torch.nn.Identity()
+        self.se_xz = _build_single_attn(attn_type, in_channels, se_reduction) if use_se else torch.nn.Identity()
+        self.se_yz = _build_single_attn(attn_type, in_channels, se_reduction) if use_se else torch.nn.Identity()
 
     def forward(self, x):
         _, _, h, w = x.size()
@@ -174,37 +160,38 @@ class NetTOPTemporalPlanes(torch.nn.Module):
 class MS3P(torch.nn.Module):
     def __init__(self, in_channels, stride=1, groups=2, operator='top',
                  use_add_fusion=True, se_mode='triplane', se_reduction=32,
-                 in_size=(224, 224), use_conv1d_planes=True):
+                 attn_type='se', in_size=(224, 224), use_conv1d_planes=True):
         super().__init__()
         self.stride = stride
         self.operator = operator
         self.use_add_fusion = use_add_fusion
         self.se_mode = se_mode
+        self.attn_type = attn_type
 
         # pw_in dùng chung cho cả 3 mặt phẳng, chia groups giống pw1 của NetTOP
         self.pw_in = conv1x1_group_block(in_channels=in_channels, out_channels=in_channels,
                                          groups=groups, use_bn=False, activation=None)
 
-        # chọn kiểu đặt SE:
-        # per_plane: mỗi mặt phẳng có 1 SE riêng
-        # triplane: SE chéo cả 3 mặt phẳng
-        # none: kiểu top net góc
+        # chọn kiểu đặt attention:
+        # per_plane: mỗi mặt phẳng có 1 bộ attention riêng
+        # triplane: attention chéo cả 3 mặt phẳng (TriPlaneSE / TriPlaneECA / TriPlaneCBAM)
+        # none: kiểu NetTOP gốc (đặt ở output sau pw2)
         use_per_plane_se = (se_mode == 'per_plane') or (se_mode == 'triplane' and operator != 'top')
         single_plane_r = 16 if (se_mode == 'triplane' and operator != 'top') else se_reduction
 
         if operator in ('top', 'xy'):
-            self.spatial = ConvPlane(in_channels, stride=stride, Temporal=False, use_se=use_per_plane_se, se_reduction=single_plane_r)
+            self.spatial = ConvPlane(in_channels, stride=stride, Temporal=False, use_se=use_per_plane_se, se_reduction=single_plane_r, attn_type=attn_type)
         if operator == 'top' and not use_conv1d_planes:
-            self.orig_temporal = NetTOPTemporalPlanes(in_channels, stride=stride, in_size=in_size, use_se=use_per_plane_se, se_reduction=single_plane_r)
+            self.orig_temporal = NetTOPTemporalPlanes(in_channels, stride=stride, in_size=in_size, use_se=use_per_plane_se, se_reduction=single_plane_r, attn_type=attn_type)
         else:
             self.orig_temporal = None
             if operator in ('top', 'xz'):
-                self.xz = ConvPlane(in_channels, stride=stride, Temporal=True, horizontal=True, use_se=use_per_plane_se, se_reduction=single_plane_r)
+                self.xz = ConvPlane(in_channels, stride=stride, Temporal=True, horizontal=True, use_se=use_per_plane_se, se_reduction=single_plane_r, attn_type=attn_type)
             if operator in ('top', 'yz'):
-                self.yz = ConvPlane(in_channels, stride=stride, Temporal=True, horizontal=False, use_se=use_per_plane_se, se_reduction=single_plane_r)
+                self.yz = ConvPlane(in_channels, stride=stride, Temporal=True, horizontal=False, use_se=use_per_plane_se, se_reduction=single_plane_r, attn_type=attn_type)
 
         if operator == 'top' and se_mode == 'triplane':
-            self.triplane_se = TriPlaneSE(in_channels, reduction_ratio=se_reduction)
+            self.triplane_se = _build_triplane_attn(attn_type, in_channels, se_reduction)
         else:
             self.triplane_se = None
 
@@ -239,7 +226,7 @@ class MS3P(torch.nn.Module):
 class MSTOP_Block(torch.nn.Module):
     
     def __init__(self, in_channels, out_channels, stride, groups=2, drop_path_rate=0.0,
-                 se_mode='triplane', se_reduction=None, in_size=(224, 224), **op):
+                 se_mode='triplane', se_reduction=None, attn_type='se', in_size=(224, 224), **op):
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
@@ -256,12 +243,13 @@ class MSTOP_Block(torch.nn.Module):
             groups=groups,
             se_mode=plane_se_mode,
             se_reduction=plane_r,
+            attn_type=attn_type,
             in_size=in_size,
             **op,
         )
        
         self.pw2 = conv1x1_group_block(in_channels=in_channels, out_channels=out_channels, groups=groups)
-        self.SE = SE(out_channels, out_r) if se_mode == 'out' else torch.nn.Identity()
+        self.SE = _build_single_attn(attn_type, out_channels, out_r) if se_mode == 'out' else torch.nn.Identity()
         self.drop_path = DropPath(drop_path_rate) if drop_path_rate > 0 else torch.nn.Identity()
         if stride == 2 or self.in_channels != self.out_channels:
             self.pointRes = conv1x1_group_block(in_channels=in_channels, out_channels=out_channels, stride=stride, groups=groups)
@@ -295,6 +283,7 @@ class MSTickNet(torch.nn.Module):
                  dropout=0.2,
                  se_mode='triplane',
                  se_reduction=None,
+                 attn_type='se',
                  **op):
         super().__init__()
         self.use_data_batchnorm = use_data_batchnorm
@@ -330,6 +319,7 @@ class MSTickNet(torch.nn.Module):
                         drop_path_rate=drop_path_rate,
                         se_mode=se_mode,
                         se_reduction=se_reduction,
+                        attn_type=attn_type,
                         in_size=in_size,
                         **op,
                     ),
@@ -371,7 +361,7 @@ class MSTickNet(torch.nn.Module):
 
 def build_MSTickNet(num_classes, cifar=False, groups=2,
                     drop_path_max=0.05, dropout=0.2,
-                    se_mode='triplane', se_reduction=None, **kwargs):
+                    se_mode='triplane', se_reduction=None, attn_type='se', **kwargs):
     init_conv_channels = 32
     
     channels = [[64], [64, 128, 128], [256, 256, 256], [512, 512, 512], [512]]
@@ -396,6 +386,7 @@ def build_MSTickNet(num_classes, cifar=False, groups=2,
                      dropout=dropout,
                      se_mode=se_mode,
                      se_reduction=se_reduction,
+                     attn_type=attn_type,
                      **kwargs)
 
 

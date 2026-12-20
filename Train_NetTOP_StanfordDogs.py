@@ -28,7 +28,8 @@ def get_args():
     parser = argparse.ArgumentParser(description='NetTOP / MS_TickNet9 training script for CIFAR and fine-grained datasets.', formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     parser.add_argument('-a', '--arch', type=str, choices=['nettop', 'msticknet9'], default='nettop', help='Model architecture.')
     parser.add_argument('--variant', type=str, choices=list(MSTICKNET9_VARIANTS.keys()), default='full', help='MS_TickNet9 ablation variant.')
-    parser.add_argument('--se-mode', type=str, choices=['triplane', 'per_plane', 'out'], default='triplane', help='SE placement for MS_TickNet9.')
+    parser.add_argument('--se-mode', type=str, choices=['triplane', 'per_plane', 'out'], default='triplane', help='SE/attention placement for MS_TickNet9.')
+    parser.add_argument('--attn', type=str, choices=['se', 'eca', 'cbam'], default='se', help='Attention type for MS_TickNet9 (se, eca, cbam).')
     parser.add_argument('--se-reduction', type=int, default=None, help='SE reduction ratio for MS_TickNet9 (default: 32 for plane modes, 16 for out).')
     parser.add_argument('--drop-path', type=float, default=0.05, help='Max DropPath rate for MS_TickNet9.')
     parser.add_argument('--no-drop-path', action='store_true', help='Disable DropPath for MS_TickNet9 (sets drop-path to 0.0).')
@@ -196,7 +197,8 @@ def main():
         elif args.arch == 'msticknet9':
             drop_path_max = 0.0 if args.no_drop_path else args.drop_path
             dp_tag = '_nodroppath' if drop_path_max <= 0.0 else ''
-            strmode = 'MSTickNet9_{}_{}{}_groups_{}'.format(args.variant, args.se_mode, dp_tag, typesize)
+            attn_tag = '' if args.attn == 'se' else '_' + args.attn
+            strmode = 'MSTickNet9_{}_{}{}{}_groups_{}'.format(args.variant, args.se_mode, attn_tag, dp_tag, typesize)
             pathout = './checkpoints/{}_MSTickNet9/{}'.format(dataset_tag, strmode)
             model = build_MSTickNet(
                 num_classes,
@@ -206,6 +208,7 @@ def main():
                 dropout=args.dropout,
                 se_mode=args.se_mode,
                 se_reduction=args.se_reduction,
+                attn_type=args.attn,
                 **MSTICKNET9_VARIANTS[args.variant],
             )
         else:
